@@ -6,6 +6,7 @@ const {
   createExam,
   updateExam,
   deleteExam,
+  deleteSlot,
   getMyExams,
   importTimetable,
 } = require('../controllers/examController');
@@ -15,6 +16,7 @@ router.get('/my-exams', protect, authorizeRoles('student', 'admin'), getMyExams)
 
 router.post('/import-timetable', protect, authorizeRoles('admin'), importTimetable);
 router.post('/import-timetable-csv', protect, authorizeRoles('admin'), importTimetable);
+router.delete('/slots/:slotId', protect, authorizeRoles('admin'), deleteSlot);
 
 router.route('/')
   .get(protect, getExams)

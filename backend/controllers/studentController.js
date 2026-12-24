@@ -146,10 +146,11 @@ const createStudent = async (req, res) => {
     // Also create or sync student user account if it doesn't exist
     const existingUser = await User.findOne({ email: student.email });
     if (!existingUser) {
+      const crypto = require('crypto');
       await User.create({
         name: student.name,
         email: student.email,
-        password: 'password123', // default student password
+        password: crypto.randomBytes(16).toString('hex'),
         role: 'student',
         referenceId: student.registerNumber,
       });
@@ -339,10 +340,11 @@ const bulkUploadStudents = async (req, res) => {
           // Sync user account
           const existingUser = await User.findOne({ email });
           if (!existingUser) {
+            const crypto = require('crypto');
             await User.create({
               name: student.name,
               email: student.email,
-              password: 'password123',
+              password: crypto.randomBytes(16).toString('hex'),
               role: 'student',
               referenceId: student.registerNumber,
             });

@@ -1,4 +1,7 @@
 const Exam = require('../models/Exam');
+const ExamSlot = require('../models/ExamSlot');
+const ExamPaper = require('../models/ExamPaper');
+const ExamSeries = require('../models/ExamSeries');
 const Subject = require('../models/Subject');
 const Department = require('../models/Department');
 const Student = require('../models/Student');
@@ -53,37 +56,226 @@ const getApplicableStudentCount = async (exam) => {
   return exam.registeredStudentsCount || 0;
 };
 
+/**
+ * Ensure a default ExamSeries exists for scheduled slots
+ */
+const ensureDefaultSeries = async () => {
+  let series = await ExamSeries.findOne({ isActive: true }).sort({ createdAt: -1 });
+  if (!series) {
+    const year = new Date().getFullYear();
+    series = await ExamSeries.create({
+      name: 'Examination Schedule',
+      code: 'EXAM',
+      academicYear: `${year}-${year + 1}`,
+      term: 'Odd',
+      semesterScope: [1, 2, 3, 4, 5, 6, 7, 8],
+    });
+  }
+  return series;
+};
+
+/**
+ * Build ExamPaper programmes array from department code/ids
+ */
+const resolvePaperProgrammes = async (deptUpper, linkedDepartmentIds, semester) => {
+  const semNum = Number(semester) || 5;
+  let deptDocs = [];
+
+  if (linkedDepartmentIds && linkedDepartmentIds.length > 0) {
+    deptDocs = await Department.find({ _id: { $in: linkedDepartmentIds } });
+  } else if (deptUpper === 'ALL' || deptUpper === 'COMMON') {
+    deptDocs = await Department.find({ isActive: true });
+  } else if (deptUpper) {
+    deptDocs = await Department.find({ code: deptUpper });
+  }
+
+  return {
+    deptDocs,
+    programmes: deptDocs.map((d) => ({
+      programme: d._id,
+      semester: semNum,
+      departmentCode: d.code,
+    })),
+  };
+};
+
+/**
+ * Clean up an ExamSlot if no ExamPaper and no Exam still reference it
+ */
+const cleanupEmptySlot = async (slotId) => {
+  if (!slotId) return false;
+  const slot = await ExamSlot.findById(slotId);
+  if (!slot) return false;
+
+  const [paperCount, examCount] = await Promise.all([
+    ExamPaper.countDocuments({ slot: slot._id }),
+    Exam.countDocuments({
+      $or: [
+        { slotId: slot._id },
+        { examDate: slot.date, startTime: slot.startTime, endTime: slot.endTime },
+      ],
+    }),
+  ]);
+
+  if (paperCount === 0 && examCount === 0) {
+    await Promise.all([
+      SeatingPlan.deleteMany({ $or: [{ slot: slot._id }, { examId: slot._id }] }),
+      Invigilation.deleteMany({ $or: [{ slot: slot._id }, { examId: slot._id }] }),
+      ExamSlot.findByIdAndDelete(slot._id),
+    ]);
+    return true;
+  }
+
+  // Update slot notes if remaining exams exist
+  const remainingExams = await Exam.find({
+    $or: [
+      { slotId: slot._id },
+      { examDate: slot.date, startTime: slot.startTime, endTime: slot.endTime },
+    ],
+  }).select('examCode examName');
+
+  if (remainingExams.length > 0) {
+    slot.notes = remainingExams.length === 1
+      ? `${remainingExams[0].examCode} - ${remainingExams[0].examName}`
+      : `${remainingExams.length} examinations scheduled`;
+    await slot.save();
+  }
+
+  return false;
+};
+
+/**
+ * Sync Exam -> ExamSlot & ExamPaper (for create & update)
+ */
+const syncExamToSlotAndPaper = async ({
+  subject,
+  deptUpper,
+  linkedDepartments,
+  semester,
+  examDate,
+  startTime,
+  endTime,
+  session,
+  examCode,
+  examName,
+  status,
+  existingSlotId,
+  existingPaperId,
+}) => {
+  const series = await ensureDefaultSeries();
+
+  // Find or create matching ExamSlot
+  let slot = await ExamSlot.findOne({ date: examDate, startTime, endTime });
+  if (!slot) {
+    slot = await ExamSlot.create({
+      series: series._id,
+      date: examDate,
+      startTime,
+      endTime,
+      notes: `${examCode} - ${examName}`,
+      seatingStatus: 'NOT_GENERATED',
+      status: status || 'Scheduled',
+    });
+  } else if (status) {
+    slot.status = status;
+    await slot.save();
+  }
+
+  // Resolve programmes for ExamPaper
+  const { deptDocs, programmes } = await resolvePaperProgrammes(
+    deptUpper,
+    linkedDepartments,
+    semester
+  );
+
+  // If no Subject exists yet, create or find one so ExamPaper can reference it
+  let resolvedSubject = subject;
+  if (!resolvedSubject) {
+    resolvedSubject = await Subject.findOne({
+      $or: [{ courseCode: examCode }, { subjectCode: examCode }],
+    });
+    if (!resolvedSubject) {
+      resolvedSubject = await Subject.create({
+        courseCode: examCode,
+        subjectCode: examCode,
+        courseName: examName,
+        subjectName: examName,
+        semester: Number(semester) || 5,
+        departments: deptDocs.map((d) => d._id),
+        type: deptUpper === 'ALL' || deptDocs.length > 1 ? 'common' : 'core',
+        isCommonPaper: deptUpper === 'ALL' || deptDocs.length > 1,
+        isActive: true,
+      });
+    }
+  }
+
+  // If editing and slot changed, remove old ExamPaper before creating/updating in new slot
+  if (existingPaperId && existingSlotId && existingSlotId.toString() !== slot._id.toString()) {
+    await ExamPaper.findByIdAndDelete(existingPaperId);
+  }
+
+  const paperType =
+    resolvedSubject.type ||
+    (deptUpper === 'ALL' || deptDocs.length > 1 ? 'common' : 'core');
+
+  const paper = await ExamPaper.findOneAndUpdate(
+    { slot: slot._id, course: resolvedSubject._id },
+    {
+      slot: slot._id,
+      course: resolvedSubject._id,
+      courseCode: examCode,
+      courseName: examName,
+      programmes,
+      type: paperType,
+    },
+    { upsert: true, new: true }
+  );
+
+  return {
+    slot,
+    paper,
+    subject: resolvedSubject,
+    deptIds: deptDocs.map((d) => d._id),
+  };
+};
+
 // @desc    Get all exams with search & filter
 // @route   GET /api/exams
 // @access  Private
 const getExams = async (req, res) => {
   try {
     const { search, department, date, session } = req.query;
-    let query = {};
+    const andConditions = [];
 
     if (search) {
       const searchRegex = new RegExp(search, 'i');
-      query.$or = [
-        { examName: searchRegex },
-        { examCode: searchRegex },
-        { department: searchRegex },
-      ];
+      andConditions.push({
+        $or: [
+          { examName: searchRegex },
+          { examCode: searchRegex },
+          { department: searchRegex },
+        ],
+      });
     }
 
     if (department && department !== 'ALL') {
-      query.$or = [
-        { department: department.toUpperCase() },
-        { department: 'ALL' },
-      ];
+      andConditions.push({
+        $or: [
+          { department: department.toUpperCase() },
+          { department: 'ALL' },
+        ],
+      });
     }
 
     if (date) {
-      query.examDate = date;
+      andConditions.push({ examDate: formatDateStr(date) });
     }
 
     if (session) {
-      query.session = session;
+      andConditions.push({ session: session.toUpperCase() });
     }
+
+    const query = andConditions.length > 0 ? { $and: andConditions } : {};
 
     const exams = await Exam.find(query)
       .populate('subjectId')
@@ -93,9 +285,15 @@ const getExams = async (req, res) => {
     // Enrich with dynamic counts
     const enrichedExams = await Promise.all(
       exams.map(async (exam) => {
-        const seatedCount = await SeatingPlan.countDocuments({ examId: exam._id });
-        const invigilatorCount = await Invigilation.countDocuments({ examId: exam._id });
-        const applicableCount = await getApplicableStudentCount(exam);
+        const seatMatch = exam.slotId
+          ? { $or: [{ slot: exam.slotId }, { examId: exam.slotId }, { examId: exam._id }] }
+          : { $or: [{ examId: exam._id }] };
+
+        const [seatedCount, invigilatorCount, applicableCount] = await Promise.all([
+          SeatingPlan.countDocuments(seatMatch),
+          Invigilation.countDocuments(seatMatch),
+          getApplicableStudentCount(exam),
+        ]);
 
         return {
           ...exam.toObject(),
@@ -126,9 +324,15 @@ const getExamById = async (req, res) => {
       return res.status(404).json({ message: 'Exam not found' });
     }
 
-    const seatedCount = await SeatingPlan.countDocuments({ examId: exam._id });
-    const invigilatorCount = await Invigilation.countDocuments({ examId: exam._id });
-    const applicableCount = await getApplicableStudentCount(exam);
+    const seatMatch = exam.slotId
+      ? { $or: [{ slot: exam.slotId }, { examId: exam.slotId }, { examId: exam._id }] }
+      : { examId: exam._id };
+
+    const [seatedCount, invigilatorCount, applicableCount] = await Promise.all([
+      SeatingPlan.countDocuments(seatMatch),
+      Invigilation.countDocuments(seatMatch),
+      getApplicableStudentCount(exam),
+    ]);
 
     res.json({
       ...exam.toObject(),
@@ -141,7 +345,7 @@ const getExamById = async (req, res) => {
   }
 };
 
-// @desc    Create exam
+// @desc    Create exam (and sync ExamSlot + ExamPaper)
 // @route   POST /api/exams
 // @access  Private (Admin)
 const createExam = async (req, res) => {
@@ -151,79 +355,112 @@ const createExam = async (req, res) => {
       examCode,
       subjectId,
       examDate,
-      session = 'FN',
+      session,
       startTime,
       endTime,
       department,
       departments,
       semester,
+      status = 'Scheduled',
     } = req.body;
 
     if (!examDate || !startTime || !endTime || !semester) {
-      return res.status(400).json({ message: 'Please provide exam date, start time, end time, and semester' });
+      return res.status(400).json({
+        message: 'Please provide exam date, start time, end time, and semester.',
+      });
     }
 
-    let finalName = examName;
-    let finalCode = examCode;
-    let linkedDepartments = departments || [];
+    let finalName = (examName || '').trim();
+    let finalCode = (examCode || '').trim().toUpperCase();
+    let linkedDepartments = Array.isArray(departments) ? departments.filter(Boolean) : [];
+    let subjectDoc = null;
 
-    if (subjectId) {
-      const subject = await Subject.findById(subjectId).populate('departments');
-      if (subject) {
-        if (!finalName) finalName = subject.subjectName;
-        if (!finalCode) finalCode = subject.subjectCode;
-        if (linkedDepartments.length === 0 && subject.departments) {
-          linkedDepartments = subject.departments.map((d) => d._id);
+    if (subjectId && typeof subjectId === 'string' && subjectId.trim() !== '') {
+      subjectDoc = await Subject.findById(subjectId.trim()).populate('departments');
+      if (subjectDoc) {
+        if (!finalName) finalName = subjectDoc.courseName || subjectDoc.subjectName || '';
+        if (!finalCode) finalCode = subjectDoc.courseCode || subjectDoc.subjectCode || '';
+        if (linkedDepartments.length === 0 && subjectDoc.departments) {
+          linkedDepartments = subjectDoc.departments.map((d) => d._id || d);
         }
       }
     }
 
     if (!finalName) {
-      return res.status(400).json({ message: 'Exam Name is required' });
+      return res.status(400).json({ message: 'Examination subject title is required.' });
+    }
+
+    if (!finalCode) {
+      finalCode = `EX${Date.now().toString().slice(-5)}`;
     }
 
     const formattedDate = formatDateStr(examDate);
+    const cleanStart = startTime.trim();
+    const cleanEnd = endTime.trim();
 
     // Validate that endTime > startTime
-    const [startH, startM] = startTime.split(':').map(Number);
-    const [endH, endM] = endTime.split(':').map(Number);
-    if (endH * 60 + endM <= startH * 60 + startM) {
-      return res.status(400).json({ message: 'End time must be after start time' });
+    const [startH, startM] = cleanStart.split(':').map(Number);
+    const [endH, endM] = cleanEnd.split(':').map(Number);
+    if (isNaN(startH) || isNaN(endH) || endH * 60 + (endM || 0) <= startH * 60 + (startM || 0)) {
+      return res.status(400).json({ message: 'End time must be after start time.' });
     }
 
-    // Timetable Conflict Check:
-    // Ensure the same department and semester doesn't have 2 distinct exams scheduled at overlapping times!
     const deptUpper = (department || 'ALL').trim().toUpperCase();
     const semNum = Number(semester);
+    const resolvedSession = (session || (startH < 12 ? 'FN' : 'AN')).toUpperCase();
+
+    // Timetable Conflict Check:
+    // Prevent same department (or ALL) + same semester from having two overlapping exams on the same date
+    const conflictDeptQuery =
+      deptUpper === 'ALL'
+        ? {}
+        : { $or: [{ department: deptUpper }, { department: 'ALL' }] };
 
     const existingDeptExams = await Exam.find({
       examDate: formattedDate,
-      department: deptUpper,
       semester: semNum,
+      ...conflictDeptQuery,
     });
 
     for (const ex of existingDeptExams) {
-      if (doIntervalsOverlap(startTime, endTime, ex.startTime, ex.endTime)) {
+      if (doIntervalsOverlap(cleanStart, cleanEnd, ex.startTime, ex.endTime)) {
         return res.status(400).json({
-          message: `Timetable conflict: Department ${deptUpper} (Semester ${semNum}) already has examination '${ex.examName}' (${ex.examCode || ''}) scheduled from ${ex.startTime} to ${ex.endTime} on ${formattedDate}.`,
+          message: `Timetable conflict: ${deptUpper} (Semester ${semNum}) already has '${ex.examName}' (${ex.examCode || ''}) scheduled from ${ex.startTime} to ${ex.endTime} on ${formattedDate}.`,
         });
       }
     }
 
-    const exam = await Exam.create({
-      examName: finalName.trim(),
-      examCode: (finalCode || `EX${Date.now().toString().slice(-4)}`).trim().toUpperCase(),
-      subjectId: subjectId || null,
-      examDate: formattedDate,
-      session: session.toUpperCase(),
-      startTime: startTime.trim(),
-      endTime: endTime.trim(),
-      department: deptUpper,
-      departments: linkedDepartments,
+    // Sync ExamSlot + ExamPaper + Subject
+    const { slot, paper, subject: syncedSubject, deptIds } = await syncExamToSlotAndPaper({
+      subject: subjectDoc,
+      deptUpper,
+      linkedDepartments,
       semester: semNum,
+      examDate: formattedDate,
+      startTime: cleanStart,
+      endTime: cleanEnd,
+      session: resolvedSession,
+      examCode: finalCode,
+      examName: finalName,
+      status,
     });
 
-    // Automatically count applicable students from Student collection
+    const exam = await Exam.create({
+      examName: finalName,
+      examCode: finalCode,
+      subjectId: syncedSubject?._id || null,
+      slotId: slot._id,
+      paperId: paper._id,
+      examDate: formattedDate,
+      session: resolvedSession,
+      startTime: cleanStart,
+      endTime: cleanEnd,
+      department: deptUpper,
+      departments: linkedDepartments.length > 0 ? linkedDepartments : deptIds,
+      semester: semNum,
+      status,
+    });
+
     const applicableCount = await getApplicableStudentCount(exam);
     exam.registeredStudentsCount = applicableCount;
     await exam.save();
@@ -234,7 +471,7 @@ const createExam = async (req, res) => {
   }
 };
 
-// @desc    Update exam
+// @desc    Update exam (and sync ExamSlot + ExamPaper)
 // @route   PUT /api/exams/:id
 // @access  Private (Admin)
 const updateExam = async (req, res) => {
@@ -259,17 +496,86 @@ const updateExam = async (req, res) => {
       return res.status(404).json({ message: 'Exam not found' });
     }
 
-    if (examName) exam.examName = examName.trim();
-    if (examCode) exam.examCode = examCode.trim().toUpperCase();
-    if (subjectId !== undefined) exam.subjectId = subjectId || null;
-    if (examDate) exam.examDate = formatDateStr(examDate);
-    if (session) exam.session = session.toUpperCase();
-    if (startTime) exam.startTime = startTime.trim();
-    if (endTime) exam.endTime = endTime.trim();
-    if (department) exam.department = department.trim().toUpperCase();
-    if (departments) exam.departments = departments;
-    if (semester) exam.semester = Number(semester);
-    if (status) exam.status = status;
+    const oldSlotId = exam.slotId;
+    const oldPaperId = exam.paperId;
+
+    const nextName = examName ? examName.trim() : exam.examName;
+    const nextCode = examCode ? examCode.trim().toUpperCase() : exam.examCode;
+    const nextDate = examDate ? formatDateStr(examDate) : exam.examDate;
+    const nextStart = startTime ? startTime.trim() : exam.startTime;
+    const nextEnd = endTime ? endTime.trim() : exam.endTime;
+    const nextDept = department ? department.trim().toUpperCase() : exam.department;
+    const nextSem = semester ? Number(semester) : exam.semester;
+    const nextSession = session ? session.toUpperCase() : exam.session;
+    const nextStatus = status || exam.status;
+    const nextDepartments = Array.isArray(departments) ? departments.filter(Boolean) : exam.departments;
+
+    // Validate endTime > startTime
+    const [startH, startM] = nextStart.split(':').map(Number);
+    const [endH, endM] = nextEnd.split(':').map(Number);
+    if (isNaN(startH) || isNaN(endH) || endH * 60 + (endM || 0) <= startH * 60 + (startM || 0)) {
+      return res.status(400).json({ message: 'End time must be after start time.' });
+    }
+
+    // Timetable conflict check excluding self
+    const conflictDeptQuery =
+      nextDept === 'ALL'
+        ? {}
+        : { $or: [{ department: nextDept }, { department: 'ALL' }] };
+
+    const existingDeptExams = await Exam.find({
+      _id: { $ne: exam._id },
+      examDate: nextDate,
+      semester: nextSem,
+      ...conflictDeptQuery,
+    });
+
+    for (const ex of existingDeptExams) {
+      if (doIntervalsOverlap(nextStart, nextEnd, ex.startTime, ex.endTime)) {
+        return res.status(400).json({
+          message: `Timetable conflict: ${nextDept} (Semester ${nextSem}) already has '${ex.examName}' (${ex.examCode || ''}) scheduled from ${ex.startTime} to ${ex.endTime} on ${nextDate}.`,
+        });
+      }
+    }
+
+    let subjectDoc = null;
+    if (subjectId && typeof subjectId === 'string' && subjectId.trim() !== '') {
+      subjectDoc = await Subject.findById(subjectId.trim());
+    } else if (exam.subjectId) {
+      subjectDoc = await Subject.findById(exam.subjectId);
+    }
+
+    // Sync slot & paper
+    const { slot, paper, subject: syncedSubject, deptIds } = await syncExamToSlotAndPaper({
+      subject: subjectDoc,
+      deptUpper: nextDept,
+      linkedDepartments: nextDepartments,
+      semester: nextSem,
+      examDate: nextDate,
+      startTime: nextStart,
+      endTime: nextEnd,
+      session: nextSession,
+      examCode: nextCode,
+      examName: nextName,
+      status: nextStatus,
+      existingSlotId: oldSlotId,
+      existingPaperId: oldPaperId,
+    });
+
+    exam.examName = nextName;
+    exam.examCode = nextCode;
+    exam.subjectId = syncedSubject?._id || null;
+    exam.slotId = slot._id;
+    exam.paperId = paper._id;
+    exam.examDate = nextDate;
+    exam.session = nextSession;
+    exam.startTime = nextStart;
+    exam.endTime = nextEnd;
+    exam.department = nextDept;
+    exam.departments = nextDepartments.length > 0 ? nextDepartments : deptIds;
+    exam.semester = nextSem;
+    exam.status = nextStatus;
+
     if (registeredStudentsCount !== undefined) {
       exam.registeredStudentsCount = Number(registeredStudentsCount);
     } else {
@@ -277,13 +583,19 @@ const updateExam = async (req, res) => {
     }
 
     await exam.save();
+
+    // Clean up old slot if exam moved to a different slot and old slot is now empty
+    if (oldSlotId && oldSlotId.toString() !== slot._id.toString()) {
+      await cleanupEmptySlot(oldSlotId);
+    }
+
     res.json(exam);
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 };
 
-// @desc    Delete exam
+// @desc    Delete exam (and clean up linked ExamPaper, empty ExamSlot, SeatingPlan, Invigilation)
 // @route   DELETE /api/exams/:id
 // @access  Private (Admin)
 const deleteExam = async (req, res) => {
@@ -293,11 +605,97 @@ const deleteExam = async (req, res) => {
       return res.status(404).json({ message: 'Exam not found' });
     }
 
-    await SeatingPlan.deleteMany({ examId: exam._id });
-    await Invigilation.deleteMany({ examId: exam._id });
+    const oldSlotId = exam.slotId;
+    const oldPaperId = exam.paperId;
+    const oldSubjectId = exam.subjectId;
+    const oldDate = exam.examDate;
+    const oldStart = exam.startTime;
+    const oldEnd = exam.endTime;
+    const oldCode = exam.examCode;
+
+    // 1. Delete the Exam document itself
     await Exam.findByIdAndDelete(req.params.id);
 
-    res.json({ message: `Exam '${exam.examName}' and all associated seat plans and duty records deleted successfully.` });
+    // 2. Delete legacy seat/duty rows tied directly to this exam._id
+    await Promise.all([
+      SeatingPlan.deleteMany({ examId: exam._id }),
+      Invigilation.deleteMany({ examId: exam._id }),
+    ]);
+
+    // 3. Find all candidate slots tied to this exam
+    const candidateSlots = await ExamSlot.find({
+      $or: [
+        ...(oldSlotId ? [{ _id: oldSlotId }] : []),
+        { date: oldDate, startTime: oldStart, endTime: oldEnd },
+      ],
+    });
+    const slotIds = candidateSlots.map((s) => s._id);
+
+    // 4. Delete matching ExamPaper(s)
+    const paperDeleteOr = [];
+    if (oldPaperId) paperDeleteOr.push({ _id: oldPaperId });
+    if (slotIds.length > 0 && oldSubjectId) {
+      paperDeleteOr.push({ slot: { $in: slotIds }, course: oldSubjectId });
+    }
+    if (slotIds.length > 0 && oldCode) {
+      paperDeleteOr.push({ slot: { $in: slotIds }, courseCode: oldCode });
+    }
+    if (paperDeleteOr.length > 0) {
+      const papersToDelete = await ExamPaper.find({ $or: paperDeleteOr }).select('_id');
+      const paperIds = papersToDelete.map((p) => p._id);
+      if (paperIds.length > 0) {
+        await Promise.all([
+          SeatingPlan.deleteMany({ paper: { $in: paperIds } }),
+          ExamPaper.deleteMany({ _id: { $in: paperIds } }),
+        ]);
+      }
+    }
+
+    // 5. Remove any now-empty ExamSlot(s) (along with stale seating/invigilation)
+    let deletedSlotsCount = 0;
+    for (const sId of slotIds) {
+      const removed = await cleanupEmptySlot(sId);
+      if (removed) deletedSlotsCount++;
+    }
+
+    res.json({
+      message: `Exam '${exam.examName}' deleted successfully.${deletedSlotsCount > 0 ? ' Empty slot removed.' : ''}`,
+      deletedSlotsCount,
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// @desc    Delete an entire ExamSlot along with its exams, papers, seating plans, and duties
+// @route   DELETE /api/exams/slots/:slotId
+// @access  Private (Admin)
+const deleteSlot = async (req, res) => {
+  try {
+    const slot = await ExamSlot.findById(req.params.slotId);
+    if (!slot) {
+      return res.status(404).json({ message: 'Examination slot not found' });
+    }
+
+    const matchingExams = await Exam.find({
+      $or: [
+        { slotId: slot._id },
+        { examDate: slot.date, startTime: slot.startTime, endTime: slot.endTime },
+      ],
+    }).select('_id');
+    const examIds = matchingExams.map((e) => e._id);
+
+    await Promise.all([
+      SeatingPlan.deleteMany({ $or: [{ slot: slot._id }, { examId: slot._id }, ...(examIds.length ? [{ examId: { $in: examIds } }] : [])] }),
+      Invigilation.deleteMany({ $or: [{ slot: slot._id }, { examId: slot._id }, ...(examIds.length ? [{ examId: { $in: examIds } }] : [])] }),
+      ExamPaper.deleteMany({ slot: slot._id }),
+      Exam.deleteMany({ _id: { $in: examIds } }),
+      ExamSlot.findByIdAndDelete(slot._id),
+    ]);
+
+    res.json({
+      message: `Examination slot ${slot.date} (${slot.startTime} - ${slot.endTime}) and ${examIds.length} exam(s) deleted.`,
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -320,11 +718,9 @@ const getMyExams = async (req, res) => {
       return res.status(404).json({ message: 'Student profile not linked to user account' });
     }
 
-    // Identify department ObjectIds
     const depts = await Department.find({ code: student.department });
     const deptIds = depts.map((d) => d._id);
 
-    // Query exams for student's department or common
     const exams = await Exam.find({
       $or: [
         { department: student.department },
@@ -336,24 +732,30 @@ const getMyExams = async (req, res) => {
       .populate('departments', 'code name')
       .sort({ examDate: 1, startTime: 1 });
 
-    // Filter by semester corresponding to student's academic year (e.g. year 3 -> semester 5 or 6)
     const minSem = (student.year - 1) * 2 + 1;
     const maxSem = student.year * 2;
     const studentExams = exams.filter((e) => !e.semester || (e.semester >= minSem && e.semester <= maxSem));
     const finalExamsList = studentExams.length > 0 ? studentExams : exams;
 
-    // Attach student's allocated seat if generated
-    const plans = await SeatingPlan.find({ studentId: student._id }).populate('hallId');
+    const plans = await SeatingPlan.find({
+      $or: [{ studentId: student._id }, { student: student._id }],
+    }).populate('hallId').populate('hall');
 
     const enriched = finalExamsList.map((exam) => {
-      const plan = plans.find((p) => p.examId.toString() === exam._id.toString());
+      const plan = plans.find((p) => {
+        const planSlot = p.slot?.toString() || p.examId?.toString();
+        return (
+          (exam.slotId && planSlot === exam.slotId.toString()) ||
+          planSlot === exam._id.toString()
+        );
+      });
       return {
         _id: exam._id,
         examId: exam,
         subjectId: exam.subjectId,
         isSeated: !!plan,
-        seatNumber: plan?.seatNumber || null,
-        hall: plan?.hallId || null,
+        seatNumber: plan?.seatLabel || plan?.seatNumber || null,
+        hall: plan?.hall || plan?.hallId || null,
         isEligible: true,
       };
     });
@@ -414,10 +816,6 @@ const parseCSV = (text) => {
 // @route   POST /api/exams/import-timetable or POST /api/exams/import-timetable-csv
 // @access  Private (Admin)
 const importTimetable = async (req, res) => {
-  const ExamSlot = require('../models/ExamSlot');
-  const ExamPaper = require('../models/ExamPaper');
-  const ExamSeries = require('../models/ExamSeries');
-
   try {
     let rawList = req.body.exams;
 
@@ -432,7 +830,7 @@ const importTimetable = async (req, res) => {
         programmes: row.programmes || row.departments || row.dept || row.programme,
         paperType: row.papertype || row.type || 'core',
         semester: row.semester || row.sem || 5,
-        seriesCode: row.series || row.seriescode || 'CAT-2',
+        seriesCode: row.series || row.seriescode || 'EXAM',
       }));
     }
 
@@ -444,20 +842,10 @@ const importTimetable = async (req, res) => {
     let skippedCount = 0;
     const errors = [];
 
-    // Ensure default ExamSeries exists
-    let series = await ExamSeries.findOne({ code: 'CAT-2' });
-    if (!series) {
-      series = await ExamSeries.create({
-        name: 'Continuous Assessment Test II',
-        code: 'CAT-2',
-        academicYear: '2026-2027',
-        term: 'ODD',
-        semesterScope: [5],
-      });
-    }
+    const series = await ensureDefaultSeries();
 
     for (const item of rawList) {
-      const date = (item.date || '').toString().trim();
+      const date = formatDateStr((item.date || '').toString().trim());
       const startTime = (item.startTime || '').toString().trim();
       const endTime = (item.endTime || '').toString().trim();
       const courseCode = (item.courseCode || '').toString().trim().toUpperCase();
@@ -469,28 +857,34 @@ const importTimetable = async (req, res) => {
       }
 
       try {
+        // Resolve programmes
+        let progCodes = [];
+        if (Array.isArray(item.programmes)) {
+          progCodes = item.programmes.map((p) => p.trim().toUpperCase()).filter(Boolean);
+        } else if (typeof item.programmes === 'string') {
+          progCodes = item.programmes.split(/[,;/]/).map((p) => p.trim().toUpperCase()).filter(Boolean);
+        }
+        const deptDocs = await Department.find({ code: { $in: progCodes } });
+
         // 1. Find or create Subject
         let subject = await Subject.findOne({
-          $or: [{ courseCode: courseCode }, { code: courseCode }],
+          $or: [{ courseCode }, { subjectCode: courseCode }],
         });
         const paperType = (item.paperType || 'core').toString().trim().toLowerCase();
         if (!subject) {
           subject = await Subject.create({
-            code: courseCode,
-            courseCode: courseCode,
-            name: courseName,
-            courseName: courseName,
+            courseCode,
+            subjectCode: courseCode,
+            courseName,
+            subjectName: courseName,
             type: paperType,
             semester: Number(item.semester) || 5,
+            departments: deptDocs.map((d) => d._id),
           });
         }
 
         // 2. Find or create ExamSlot
-        let slot = await ExamSlot.findOne({
-          date,
-          startTime,
-          endTime,
-        });
+        let slot = await ExamSlot.findOne({ date, startTime, endTime });
         if (!slot) {
           slot = await ExamSlot.create({
             series: series._id,
@@ -502,25 +896,16 @@ const importTimetable = async (req, res) => {
           });
         }
 
-        // 3. Resolve programmes
-        let progCodes = [];
-        if (Array.isArray(item.programmes)) {
-          progCodes = item.programmes.map((p) => p.trim().toUpperCase()).filter(Boolean);
-        } else if (typeof item.programmes === 'string') {
-          progCodes = item.programmes.split(/[,;/]/).map((p) => p.trim().toUpperCase()).filter(Boolean);
-        }
-
-        const deptDocs = await Department.find({ code: { $in: progCodes } });
         const programmes = deptDocs.map((d) => ({
           programme: d._id,
           semester: Number(item.semester) || 5,
           departmentCode: d.code,
         }));
 
-        // 4. Find or create ExamPaper
+        // 3. Find or create ExamPaper
         let paper = await ExamPaper.findOne({
           slot: slot._id,
-          $or: [{ course: subject._id }, { courseCode: courseCode }],
+          $or: [{ course: subject._id }, { courseCode }],
         });
         if (!paper) {
           paper = await ExamPaper.create({
@@ -537,12 +922,14 @@ const importTimetable = async (req, res) => {
           await paper.save();
         }
 
-        // 5. Also sync Exam document for backwards compatibility
+        // 4. Sync Exam document
         let exam = await Exam.findOne({
           examDate: date,
           startTime,
           $or: [{ subjectId: subject._id }, { examCode: courseCode }],
         });
+        const [sH] = startTime.split(':').map(Number);
+        const sess = !isNaN(sH) && sH >= 12 ? 'AN' : 'FN';
         if (!exam) {
           await Exam.create({
             examName: courseName,
@@ -552,11 +939,18 @@ const importTimetable = async (req, res) => {
             departments: deptDocs.map((d) => d._id),
             semester: Number(item.semester) || 5,
             examDate: date,
+            session: sess,
             startTime,
             endTime,
             slotId: slot._id,
             paperId: paper._id,
           });
+        } else {
+          exam.slotId = slot._id;
+          exam.paperId = paper._id;
+          exam.endTime = endTime;
+          exam.session = sess;
+          await exam.save();
         }
 
         addedCount++;
@@ -583,6 +977,7 @@ module.exports = {
   createExam,
   updateExam,
   deleteExam,
+  deleteSlot,
   getMyExams,
   importTimetable,
 };

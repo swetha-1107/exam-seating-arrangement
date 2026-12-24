@@ -81,12 +81,22 @@ const Sidebar = () => {
 
       <div className="sidebar-footer">
         <div className="user-badge-container">
-          <div className="user-badge-initial">
-            {user?.name ? user.name.charAt(0).toUpperCase() : 'A'}
-          </div>
+          {user?.avatar ? (
+            <img
+              src={user.avatar}
+              alt={user?.name || 'User'}
+              className="user-badge-initial"
+              style={{ objectFit: 'cover', padding: 0 }}
+              referrerPolicy="no-referrer"
+            />
+          ) : (
+            <div className="user-badge-initial">
+              {user?.name ? user.name.charAt(0).toUpperCase() : 'U'}
+            </div>
+          )}
           <div className="user-badge-meta">
-            <h4>{user?.name || 'Administrator'}</h4>
-            <p>{user?.email || 'admin@eec.srmrmp.edu.in'}</p>
+            <h4>{user?.name || 'User'}</h4>
+            <p>{user?.email || ''}</p>
           </div>
         </div>
 

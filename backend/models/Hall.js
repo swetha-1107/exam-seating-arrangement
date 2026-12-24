@@ -17,8 +17,7 @@ const hallSchema = new mongoose.Schema(
     },
     block: {
       type: String,
-      required: [true, 'Block is required (MAIN, CIVIL, MECH)'],
-      enum: ['MAIN', 'CIVIL', 'MECH'],
+      required: [true, 'Block is required'],
       default: 'MAIN',
       trim: true,
       uppercase: true,
@@ -29,9 +28,8 @@ const hallSchema = new mongoose.Schema(
       trim: true,
     },
     floor: {
-      type: String,
-      required: [true, 'Floor is required (GROUND, FIRST, SECOND, THIRD, SIXTH)'],
-      enum: ['GROUND', 'FIRST', 'SECOND', 'THIRD', 'SIXTH', 0, 1, 2, 3, 4, 5, 6],
+      type: mongoose.Schema.Types.Mixed,
+      required: [true, 'Floor is required'],
       default: 'GROUND',
     },
     benchRows: {
@@ -84,8 +82,8 @@ const hallSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// Auto-calculate capacity and keep aliases in sync
-hallSchema.pre('save', function (next) {
+// Auto-calculate capacity and keep aliases in sync BEFORE validation
+hallSchema.pre('validate', function (next) {
   if (this.hallCode && !this.hallNumber) this.hallNumber = this.hallCode;
   if (this.hallNumber && !this.hallCode) this.hallCode = this.hallNumber;
   if (this.block && !this.building) this.building = this.block;
@@ -97,11 +95,26 @@ hallSchema.pre('save', function (next) {
   if (this.columns && !this.benchColumns) this.benchColumns = this.columns;
 
   const spb = this.seatsPerBench || 2;
-  const computed = this.benchRows * this.benchColumns * spb;
-  this.capacity = this.usableCapacity ? this.usableCapacity : computed;
+  if (this.benchRows && this.benchColumns) {
+    const computed = this.benchRows * this.benchColumns * spb;
+    if (!this.capacity) {
+      this.capacity = this.usableCapacity ? this.usableCapacity : computed;
+    } else if (this.usableCapacity) {
+      this.capacity = this.usableCapacity;
+    }
+  }
 
-  if (this.isActive !== undefined) this.isAvailable = this.isActive;
-  if (this.isAvailable !== undefined) this.isActive = this.isAvailable;
+  if (this.isModified('isAvailable') && !this.isModified('isActive')) {
+    this.isActive = this.isAvailable;
+  } else if (this.isModified('isActive') && !this.isModified('isAvailable')) {
+    this.isAvailable = this.isActive;
+  } else if (this.isNew) {
+    if (this.isActive === undefined && this.isAvailable !== undefined) {
+      this.isActive = this.isAvailable;
+    } else if (this.isAvailable === undefined && this.isActive !== undefined) {
+      this.isAvailable = this.isActive;
+    }
+  }
 
   next();
 });

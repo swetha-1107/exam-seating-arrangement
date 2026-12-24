@@ -70,10 +70,11 @@ const createFaculty = async (req, res) => {
     // Create or sync User account
     let user = await User.findOne({ email: email.trim().toLowerCase() });
     if (!user) {
+      const crypto = require('crypto');
       user = await User.create({
         name: name.trim(),
         email: email.trim().toLowerCase(),
-        password: 'password123',
+        password: crypto.randomBytes(16).toString('hex'),
         role: 'faculty',
         referenceId: cleanFacultyId,
       });

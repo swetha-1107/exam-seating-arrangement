@@ -50,6 +50,8 @@ const ExamManagement = () => {
 
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
 
   const handleFileUpload = (e) => {
     const file = e.target.files[0];
@@ -118,7 +120,7 @@ const ExamManagement = () => {
       subjectId: '',
       examName: '',
       examCode: '',
-      department: departments.length > 0 ? departments[0].code : 'IT',
+      department: departments.length > 0 ? departments[0].code : 'ALL',
       semester: '5',
       examDate: new Date().toISOString().split('T')[0],
       session: 'FN',
@@ -174,35 +176,60 @@ const ExamManagement = () => {
   };
 
   const handleFormSubmit = async (e) => {
-    e.preventDefault();
+    if (e && e.preventDefault) e.preventDefault();
     setError('');
+
+    if (!formData.examName.trim()) {
+      setError('Examination Subject Title is required.');
+      return;
+    }
+    if (!formData.examDate || !formData.startTime || !formData.endTime) {
+      setError('Please provide exam date, start time, and end time.');
+      return;
+    }
+
     try {
+      setSubmitting(true);
+      const payload = {
+        ...formData,
+        examName: formData.examName.trim(),
+        examCode: formData.examCode.trim().toUpperCase(),
+        semester: Number(formData.semester),
+      };
+
       if (editingExam) {
-        await api.put(`/exams/${editingExam._id}`, formData);
-        setSuccess(`Exam '${formData.examName}' (${formData.examCode}) updated.`);
+        await api.put(`/exams/${editingExam._id}`, payload);
+        setSuccess(`Exam '${payload.examName}' (${payload.examCode || 'Updated'}) updated successfully.`);
       } else {
-        await api.post('/exams', formData);
-        setSuccess(`Exam '${formData.examName}' (${formData.examCode}) scheduled successfully.`);
+        await api.post('/exams', payload);
+        setSuccess(`Exam '${payload.examName}' (${payload.examCode || 'Added'}) scheduled successfully.`);
       }
       setIsModalOpen(false);
-      fetchData();
+      await fetchData();
       setTimeout(() => setSuccess(''), 4000);
     } catch (err) {
       setError(err.message || 'Operation failed');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleDelete = async (id, name) => {
-    if (!window.confirm(`Delete exam '${name}'? This will also remove any seating allocations and invigilation duties.`)) {
+    if (!window.confirm(`Delete exam '${name}'? This will also remove any linked slot, seating allocations, and invigilation duties.`)) {
       return;
     }
     try {
+      setDeletingId(id);
+      setError('');
       await api.delete(`/exams/${id}`);
-      setSuccess(`Exam '${name}' deleted.`);
-      fetchData();
+      setExams((prev) => prev.filter((item) => item._id !== id));
+      setSuccess(`Exam '${name}' deleted successfully.`);
+      await fetchData();
       setTimeout(() => setSuccess(''), 4000);
     } catch (err) {
       setError(err.message || 'Failed to delete exam');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -374,6 +401,7 @@ const ExamManagement = () => {
                           onClick={() => handleDelete(exam._id, exam.examName)}
                           className="btn btn-danger-outline btn-sm"
                           title="Delete Exam"
+                          disabled={deletingId === exam._id}
                         >
                           <Trash2 size={14} />
                         </button>
@@ -407,8 +435,8 @@ const ExamManagement = () => {
             <button type="button" className="btn btn-secondary" onClick={() => setIsModalOpen(false)}>
               Cancel
             </button>
-            <button type="button" className="btn btn-primary" onClick={handleFormSubmit}>
-              {editingExam ? 'Update Schedule' : 'Schedule Examination'}
+            <button type="button" className="btn btn-primary" onClick={handleFormSubmit} disabled={submitting}>
+              {submitting ? 'Saving...' : editingExam ? 'Update Schedule' : 'Schedule Examination'}
             </button>
           </>
         }

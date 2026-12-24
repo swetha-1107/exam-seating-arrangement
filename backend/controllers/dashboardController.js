@@ -105,7 +105,7 @@ const getDashboardStats = async (req, res) => {
     res.json({
       counts: {
         totalStudents,
-        totalProgrammes: totalProgrammes || 8,
+        totalProgrammes,
         totalHalls,
         totalFaculty,
         totalExams,

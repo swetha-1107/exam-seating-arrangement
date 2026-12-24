@@ -94,18 +94,6 @@ app.use('/api/seating', require('./routes/seatingRoutes'));
 app.use('/api/invigilation', require('./routes/invigilationRoutes'));
 app.use('/api/dashboard', require('./routes/dashboardRoutes'));
 
-// Seed endpoint for quick demo reset
-app.post('/api/seed', async (req, res) => {
-  try {
-    const seedModule = require('./scripts/seed');
-    const runSeed = typeof seedModule === 'function' ? seedModule : seedModule.runSeed;
-    const result = await runSeed();
-    res.json({ success: true, message: 'Database successfully seeded with realistic sample data!', result });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-});
-
 // Fallback 404 handler
 app.use((req, res, next) => {
   res.status(404).json({ message: `Endpoint ${req.originalUrl} not found` });

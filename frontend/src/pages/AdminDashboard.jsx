@@ -11,8 +11,7 @@ import {
   CheckCircle2,
   AlertCircle,
   FileText,
-  ShieldCheck,
-  BookOpen,
+  Trash2,
 } from 'lucide-react';
 import StatCard from '../components/StatCard';
 import api from '../services/api';
@@ -21,6 +20,8 @@ const AdminDashboard = () => {
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [deletingSlotId, setDeletingSlotId] = useState(null);
   const navigate = useNavigate();
 
   const fetchStats = async () => {
@@ -33,6 +34,24 @@ const AdminDashboard = () => {
       setError(err.message || 'Failed to load dashboard statistics.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDeleteSlot = async (slot) => {
+    if (!window.confirm(`Delete examination slot ${slot.date} (${slot.startTime} – ${slot.endTime}) and all its scheduled exams?`)) {
+      return;
+    }
+    try {
+      setDeletingSlotId(slot._id);
+      setError('');
+      await api.delete(`/exams/slots/${slot._id}`);
+      setSuccess(`Deleted slot ${slot.date} (${slot.startTime} – ${slot.endTime}).`);
+      await fetchStats();
+      setTimeout(() => setSuccess(''), 4000);
+    } catch (err) {
+      setError(err.message || 'Failed to delete examination slot.');
+    } finally {
+      setDeletingSlotId(null);
     }
   };
 
@@ -93,6 +112,13 @@ const AdminDashboard = () => {
         </div>
       </div>
 
+      {success && (
+        <div className="alert alert-success" style={{ marginBottom: '1.25rem' }}>
+          <CheckCircle2 size={16} />
+          <span>{success}</span>
+        </div>
+      )}
+
       {error && (
         <div className="alert alert-danger" style={{ marginBottom: '1.25rem' }}>
           {error}
@@ -109,7 +135,7 @@ const AdminDashboard = () => {
         />
         <StatCard
           title="Academic Programmes"
-          value={counts.totalProgrammes || '8'}
+          value={counts.totalProgrammes?.toLocaleString() ?? '0'}
           icon={GraduationCap}
           color="purple"
         />
@@ -272,13 +298,24 @@ const AdminDashboard = () => {
                     </td>
                     <td>{getStatusBadge(slot.seatingStatus)}</td>
                     <td style={{ textAlign: 'right' }}>
-                      <button
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => navigate(`/admin/seating?slotId=${slot._id}`)}
-                        style={{ padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
-                      >
-                        Seating
-                      </button>
+                      <div style={{ display: 'inline-flex', gap: '0.35rem', alignItems: 'center' }}>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => navigate(`/admin/seating?slotId=${slot._id}`)}
+                          style={{ padding: '0.25rem 0.5rem', fontSize: '0.78rem' }}
+                        >
+                          Seating
+                        </button>
+                        <button
+                          className="btn btn-danger-outline btn-sm"
+                          onClick={() => handleDeleteSlot(slot)}
+                          disabled={deletingSlotId === slot._id}
+                          style={{ padding: '0.25rem 0.45rem' }}
+                          title="Delete Slot & Exams"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}

@@ -55,8 +55,8 @@ const subjectSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// Keep aliases in sync
-subjectSchema.pre('save', function (next) {
+// Keep aliases in sync before validation runs so either field pair works
+subjectSchema.pre('validate', function (next) {
   if (this.courseCode && !this.subjectCode) this.subjectCode = this.courseCode;
   if (this.subjectCode && !this.courseCode) this.courseCode = this.subjectCode;
   if (this.courseName && !this.subjectName) this.subjectName = this.courseName;

@@ -8,6 +8,7 @@ const {
 } = require('../controllers/departmentController');
 const { protect, authorizeRoles } = require('../middleware/authMiddleware');
 
+router.get('/public', getDepartments);
 router.get('/', protect, getDepartments);
 router.post('/', protect, authorizeRoles('admin'), createDepartment);
 router.put('/:id', protect, authorizeRoles('admin'), updateDepartment);

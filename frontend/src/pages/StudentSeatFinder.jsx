@@ -116,31 +116,8 @@ const StudentSeatFinder = () => {
           </button>
         </form>
 
-        {/* Demo Fast-Search Pills */}
-        <div style={{ marginTop: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', fontSize: '0.8rem', color: '#64748b' }}>
-          <span>Try sample register numbers:</span>
-          {['23IT001', '23CSE001', '23ECE001', '23MECH001'].map((reg) => (
-            <button
-              key={reg}
-              type="button"
-              onClick={() => {
-                setRegisterNumber(reg);
-                lookupSeat(reg);
-              }}
-              style={{
-                border: '1px solid #cbd5e1',
-                background: '#f8fafc',
-                padding: '2px 8px',
-                borderRadius: '6px',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-                fontFamily: 'JetBrains Mono',
-              }}
-            >
-              {reg}
-            </button>
-          ))}
+        <div style={{ marginTop: '0.85rem', fontSize: '0.8rem', color: '#64748b' }}>
+          Enter your assigned Register Number to locate your examination hall and bench.
         </div>
       </div>
 
